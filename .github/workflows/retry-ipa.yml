@@ -1,0 +1,38 @@
+name: Retry IPA build without runner
+
+on:
+  workflow_run:
+    workflows: [Build unsigned IPA]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      # Real build errors and manual cancels must not be retried,
+      # so only GitHub's "no runner" message counts.
+      - name: Rerun if no runner was assigned
+        run: |
+          jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --jq '.jobs[].id')
+          for job in $jobs; do
+            messages=$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message')
+            if grep -q 'not acquired by Runner' <<<"$messages"; then
+              echo "Attempt $ATTEMPT got no runner, starting it again"
+              gh run rerun "$RUN_ID"
+              exit 0
+            fi
+          done
+          echo "Not a runner shortage, leaving the run alone"
