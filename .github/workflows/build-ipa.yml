@@ -2,6 +2,12 @@ name: Build unsigned IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner image
+        type: choice
+        options: [macos-26-intel, xcode-27]
+        default: macos-26-intel
   push:
     branches: [main]
 
@@ -17,7 +23,8 @@ env:
 
 jobs:
   build:
-    runs-on: xcode-27
+    # Apple Silicon runners are often unavailable, Intel builds the same arm64 app.
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 90
     steps:
       # Two vendored cores fetch libpng from SourceForge, one over plain git://.
