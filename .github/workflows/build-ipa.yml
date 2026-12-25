@@ -1,0 +1,101 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
+
+env:
+  BUNDLE_ID_PREFIX: me.klemenz
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      # Two vendored cores fetch libpng from SourceForge, one over plain git://.
+      # The GitHub mirror has the same pinned commits and is more reliable.
+      - name: Use the GitHub mirror for libpng
+        run: |
+          git config --global --add url."https://github.com/pnggroup/libpng.git".insteadOf git://git.code.sf.net/p/libpng/code
+          git config --global --add url."https://github.com/pnggroup/libpng.git".insteadOf https://git.code.sf.net/p/libpng/code
+
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Set bundle identifier prefix
+        run: echo "ROMM_BUNDLE_ID_PREFIX = $BUNDLE_ID_PREFIX" > romm/Config/Signing.xcconfig
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          # Xcode 27 rejects the old minimum versions of some vendored cores,
+          # so the app's own minimum is applied to every project.
+          xcodebuild build \
+            -project romm/romm.xcodeproj \
+            -scheme romm \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
+            IPHONEOS_DEPLOYMENT_TARGET=18.6 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            | tee build.log | xcbeautify --renderer github-actions
+
+      - name: Show errors
+        if: failure()
+        run: grep -nE 'error:|BUILD FAILED' build.log | head -50 || true
+
+      - name: Package IPA
+        id: package
+        run: |
+          app=build/DerivedData/Build/Products/Release-iphoneos/romm.app
+          plist="$app/Info.plist"
+          read_key() { /usr/libexec/PlistBuddy -c "Print :$1" "$plist"; }
+          version=$(read_key CFBundleShortVersionString)
+          number=$(read_key CFBundleVersion)
+          test -f "$app/$(read_key CFBundleExecutable)"
+          echo "Bundle ID: $(read_key CFBundleIdentifier)"
+          ls "$app/Frameworks"
+
+          mkdir Payload
+          ditto "$app" Payload/romm.app
+          ipa="romm-$version-b$number-unsigned.ipa"
+          zip -qry "$ipa" Payload
+          ls -lh "$ipa"
+          echo "ipa=$ipa" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version-b$number" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: romm-unsigned-ipa
+          path: ${{ steps.package.outputs.ipa }}
+          if-no-files-found: error
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          IPA: ${{ steps.package.outputs.ipa }}
+          TAG: ${{ steps.package.outputs.tag }}
+        run: |
+          notes="Unsigned IPA for sideloading, built from $GITHUB_SHA."
+          # The build number only changes upstream, so a rebuild replaces the IPA.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA" --clobber
+            gh release edit "$TAG" --notes "$notes"
+          else
+            gh release create "$TAG" "$IPA" --target "$GITHUB_SHA" --title "RomM $TAG" --notes "$notes"
+          fi
